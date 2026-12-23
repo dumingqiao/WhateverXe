@@ -4544,6 +4544,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	// This must precede tglLoadHDMIWiring, tglPrepareMMIOUC and TGL FIA reads.
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
+	tglEDPRefreshModeset=checkKernelArgument("-wex-edp-refresh-modeset");
     // ADLP_LOAD_ONLY_KERNEL: do not enter TGL MMIO/FIA, bootstrap or VM setup.
     const auto physicalEntry=XELP::deviceEntry(xeProfile.identity);
     adlpLoadOnly=physicalEntry && xeProfile.mobileDisplay13() &&
@@ -19440,8 +19441,27 @@ bool XE::wrapTGLRetainedMode(void *controller, void *fb, void *path, void *param
     // A successful native partial update leaves the firmware link eligible.
     // A forced retrain must end the handoff even before the native stop.
     const bool retrain = rgb && prepareDisplay12RGBMode(controller,path,mode,true);
-    if (!rgb || retrain) endTGLBootMode(path);
-    return retrain;
+    const bool refresh = !retrain && self->tglEDPRefreshModeset && tglPanelStreamChanged(path,mode);
+    if (!rgb || retrain || refresh) endTGLBootMode(path);
+    return retrain || refresh;
+}
+
+// The donor's paramsClockCompare includes the stream M/N only for external DP
+// (port type 1). Two internal eDP modes with the same raster and a different
+// pixel clock therefore compare equal: hwSetMode takes its partial path, copies
+// the new CRTCParams to path+0x128 and never programs the new M/N, so the panel
+// keeps the old refresh rate. CRTCParams 0x38/0x3C hold LINK M/N and 0x40/0x44
+// DATA M/N. A difference from the programmed copy requests the native full
+// modeset, the same path as at boot.
+bool XE::tglPanelStreamChanged(void *path, const uint32_t *mode) {
+    using Display13FBMemory::field;
+    if (!path || !mode || tglPanelDepthPort(field<void *>(path,0x3648)) > 1)
+        return false;
+    const auto live = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(path)+0x128);
+    for (unsigned i = 0x38/4; i <= 0x44/4; ++i)
+        if (mode[i] != live[i])
+            return true;
+    return false;
 }
 
 // Translate the native request before comparison. Only the retained phase

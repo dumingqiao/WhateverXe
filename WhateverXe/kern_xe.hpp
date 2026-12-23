@@ -580,6 +580,8 @@ private:
 	mach_vm_address_t orgTGLRetainedMode {}, tglRetainedModeCaller {};
 	static bool keepTGLBootLink(void *controller, void *fb, void *path, void *params, const void *timing, void *scaler);
 	static bool wrapTGLRetainedMode(void *, void *, void *, void *, const void *, void *);
+	static bool tglPanelStreamChanged(void *path, const uint32_t *mode);
+	bool tglEDPRefreshModeset {false}; // -wex-edp-refresh-modeset
 	bool tglPanelDepthReady {false};
  bool display13PanelPWMReady {},display13PanelPowerReady {},display13PanelProbeReady {};
  mach_vm_address_t orgDisplay13PanelPower {};

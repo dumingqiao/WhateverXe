@@ -42,6 +42,8 @@ struct XE {
     static bool keepTGLBootLink(void*,void*,void*,void*,const void*,void*) {return false;}
     static bool wrapTGLRetainedMode(void*,void*,void*,void*,const void*,void*);
     static uint32_t tglPanelDepthPort(void *p) {return p && currentScenario<4 ? 1 : 9;}
+    bool tglEDPRefreshModeset = false;
+    static bool tglPanelStreamChanged(void*,const uint32_t*);
 } xe, *callbackXE = &xe;
 #define FunctionCast(f,p) (p)
 #define __builtin_return_address(n) caller
@@ -86,6 +88,26 @@ extern "C" unsigned replay(bool full, uint32_t liveLink, uint32_t requestedLink,
     result[0]=regs[1]; result[1]=regs[2]; result[2]=params[3]; result[3]=params[12];
     return writes;
 }
+// A native partial update on the internal eDP whose stream M/N differs from the
+// programmed copy at path+0x128 becomes a complete modeset.
+extern "C" unsigned refresh(bool enabled, bool full, unsigned scenario, uint32_t liveLink, uint32_t wantedLink,
+                            uint32_t liveData, uint32_t wantedData) {
+    alignas(8) uint8_t ctrl[0xe00]{}, fb[0x200]{}, path[0x3650]{}, port[0x600]{};
+    uint32_t params[60]{};
+    uint16_t timing[80]{};
+    auto putPtr=[](uint8_t *out, void *ptr){memcpy(out,&ptr,sizeof(ptr));};
+    putPtr(fb+0x1d0,ctrl); putPtr(path+0x3648,port);
+    currentScenario=scenario; caller=1; xe.tglObservationController=ctrl;
+    timing[0x88/2]=2;  // not RGB: no live register access
+    auto live=reinterpret_cast<uint32_t *>(path+0x128);
+    live[0x38/4]=liveLink; live[0x3c/4]=0x80000; live[0x40/4]=liveData; live[0x44/4]=0x800000;
+    params[0x38/4]=wantedLink; params[0x3c/4]=0x80000; params[0x40/4]=wantedData; params[0x44/4]=0x800000;
+    xe.orgTGLRetainedMode=[](void*,void*,void*,void*,const void*,void*){return nativeUpdate;};
+    nativeUpdate=full; xe.tglEDPRefreshModeset=enabled;
+    const bool changed=XE::wrapTGLRetainedMode(ctrl,fb,path,params,timing,nullptr);
+    xe.tglEDPRefreshModeset=false;
+    return changed;
+}
 """
 with tempfile.TemporaryDirectory() as d:
     cpp, lib = Path(d)/"replay.cpp", Path(d)/"replay.dylib"
@@ -95,6 +117,19 @@ with tempfile.TemporaryDirectory() as d:
     word = ctypes.c_uint32
     replay.argtypes = [ctypes.c_bool] + [word]*7 + [ctypes.POINTER(word)]
     replay.restype = word
+    refresh = ctypes.CDLL(str(lib)).refresh
+    refresh.argtypes = [ctypes.c_bool,ctypes.c_bool,ctypes.c_uint] + [word]*4
+    refresh.restype = word
+    # 2560x1440 at 40 Hz (161.92 MHz) and 165 Hz (667.9 MHz), 2735x1480 total,
+    # both at 5.4 Gbit/s x4 and 8 bpc: {LINK_M, DATA_M}.
+    lo = (0x26618,0x7e1cc928); hi = (0x9e4fe,0x7e76bc93)
+    assert refresh(True,False,0,lo[0],hi[0],lo[1],hi[1]) == 1
+    assert refresh(True,False,0,hi[0],lo[0],hi[1],lo[1]) == 1
+    assert refresh(True,False,0,lo[0],lo[0],lo[1],hi[1]) == 1
+    assert refresh(True,False,0,lo[0],lo[0],lo[1],lo[1]) == 0
+    assert refresh(False,False,0,lo[0],hi[0],lo[1],hi[1]) == 0
+    assert refresh(True,False,4,lo[0],hi[0],lo[1],hi[1]) == 0
+    assert refresh(True,True,0,lo[0],lo[0],lo[1],lo[1]) == 1
     compare = None
     if len(sys.argv) > 1:
         if platform.machine() != "x86_64":
