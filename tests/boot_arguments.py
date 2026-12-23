@@ -17,7 +17,7 @@ used = set()
 for directory in ['WhateverXe', 'AppleIntelTGLCompat']:
     for path in (root / directory).iterdir():
         if path.suffix not in {'.cpp', '.inc'}: continue
-        used.update(re.findall(r'(?:checkKernelArgument|PE_parse_boot_argn)\("([^"]+)"', path.read_text()))
+        used.update(re.findall(r'(?:checkKernelArgument|PE_parse_boot_argn|panelOption)\("([^"]+)"', path.read_text()))
 for array, expected in [('Off', '-wexoff'), ('Debug', '-wexdbg'), ('Beta', '-wexbeta')]:
     body = re.search(r'bootarg' + array + r'\[\] \{(.*?)\}', start, re.S).group(1)
     assert re.findall(r'"([^"]+)"', body) == [expected]
@@ -36,6 +36,25 @@ assert "const bool linearTest = display13FramebufferRequested;" in xe
 init = xe[xe.index('void XE::init() {'):xe.index('void XE::deinit()')]
 assert 'BaseDeviceInfo' not in init and 'CPU_MODEL' not in init
 entry = re.search(r'extern "C" kern_return_t tglStart\(.*?\n\}', provider, re.S).group()
+# Options this machine's panel needs default on; experiments and tracing stay opt-in.
+panel = {'-wex-skip-gputicks','-wex-tgl-edp-keep','-wex-edp-clock-order','-wex-edp-max-lanes',
+ '-wex-tgl-pll-table','-wex-edp-dsc-off','-wex-edp-cr-wait','-wex-edp-rate-select','-wex-edp-fw-off',
+ '-wex-edp-tps-late','-wex-edp-aux-hold','-wex-edp-i915-pps','-wex-edp-late-config','-wex-edp-no-assr',
+ '-wex-edp-odcc','-wex-edp-refresh-modeset'}
+assert set(re.findall(r'panelOption\("([^"]+)"\)', xe)) == panel
+direct = set(re.findall(r'checkKernelArgument\("([^"]+)"\)', xe))
+assert not direct & panel
+assert {'-wex-panel-manual','-wex-display-trace','-wex-edp-keep-deeper','-wex-edp-pps-cycle','-wex-edp-hbr'} <= direct
+option = xe[xe.index('static bool panelOption('):xe.index('\n}\n', xe.index('static bool panelOption('))+3]
+with tempfile.TemporaryDirectory(prefix='wex-panel-option-') as tmp:
+    cpp = Path(tmp)/'option.cpp'
+    cpp.write_text('#include <cassert>\n#include <set>\n#include <string>\nstatic std::set<std::string> args;\n'
+     'static bool checkKernelArgument(const char *n) { return args.count(n); }\n' + option +
+     'int main() { for (const char *n : {' + ','.join('"'+n+'"' for n in sorted(panel)) + '}) {\n'
+     ' args={}; assert(panelOption(n)); args={"-wex-panel-manual"}; assert(!panelOption(n));\n'
+     ' args={"-wex-panel-manual",n}; assert(panelOption(n)); } }\n')
+    subprocess.run(['clang++','-std=c++17','-Wall','-Werror',str(cpp),'-o',str(Path(tmp)/'option')], check=True)
+    subprocess.run([str(Path(tmp)/'option')], check=True)
 # Execute the production prerequisite expressions at all three entry points.
 prerequisites = []
 for method,stop in [('wrapTGLFramebufferStart',' tglRecordStartOrder'),

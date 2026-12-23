@@ -49,6 +49,14 @@
 #include "kern_edp_training_rate.hpp"
 #include "kern_tgl_edp_handoff.hpp"
 
+// Local build for one machine (LAPKC71F, 8086:9A60, BOE NE156QHM-NY2). Its panel only
+// lights with these options together, so they default on and need no boot arguments.
+// -wex-panel-manual restores per-argument control for diagnosis.
+static bool panelOption(const char *name) {
+    return !checkKernelArgument("-wex-panel-manual") || checkKernelArgument(name);
+}
+
+
 namespace {
 enum TGLBootPhase : unsigned { Unseen, Available, Checking, Retained, Finished };
 struct TGLBootPanel {
@@ -60,7 +68,7 @@ TGLBootPanel tglBootPanels[4];
 // A healthy firmware link alone does not justify suppressing a native
 // full modeset. Only arm the initial handoff when explicitly requested.
 template<class Read> void captureTGLBootPanels(Read read) {
-    if (!checkKernelArgument("-wex-tgl-edp-keep")) return;
+    if (!panelOption("-wex-tgl-edp-keep")) return;
     for (unsigned pipe = 0; pipe < 4; ++pipe) {
         auto &boot = tglBootPanels[pipe];
         if (TGLEDPHandoff::capture(read, pipe, boot.firmware))
@@ -4540,10 +4548,79 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
     return ready;
 }
 
+#ifdef KERNEL
+namespace {
+// Only registers i915 or the donor actually use: exp4 also read PORT_CL_DW15/16 (0x16203C/0x162040,
+// unused by i915) and the machine hung at boot before logd started. Combo PHY MMIO can stall on holes.
+// Local diagnostic (exp4): one register set sampled at boot (GOP state) and during eDP TPS1.
+// Power, DC state, CDCLK, combo PHY A misc/COMP/CL/TX, DPLL0, transcoder A, DDI A, PSR, PPS.
+constexpr uint32_t wexSnapRegs[] {
+	0x45400,0x45404,0x45440,0x45444,0x45450,0x45454,0x45504,0x45520,0x42000,0x45008,0x46000,0x46070,
+	0x64C00,0x162100,0x162104,0x16210C,0x162120,0x162124,0x162128,
+	0x162014,0x162028,0x162030,0x162804,0x1628A0,
+	0x162888,0x162890,0x162894,0x16289C,0x162988,0x162990,0x16299C,
+	0x162A88,0x162A90,0x162A9C,0x162B88,0x162B90,0x162B9C,
+	0x164280,0x46010,0x164284,0x164288,
+	0x46140,0x60400,0x60404,0x60540,0x60544,0x64000,0x70008,0x420C0,0x60800,0x60900,
+	0xC7200,0xC7204,0x44470,0xC4000};
+constexpr uint32_t wexSnapHeader = 4;
+struct WEXSnapState {
+	void *port {};
+	volatile uint8_t *base {};
+	uint32_t size {}, round {}, reads {};
+	uint64_t t0 {};
+	bool armed {};
+} wexSnap;
+void wexSnapFill(volatile uint8_t *base, uint32_t *out) {
+	for (size_t i = 0; i < arrsize(wexSnapRegs); ++i)
+		out[wexSnapHeader + i] = *reinterpret_cast<volatile uint32_t *>(base + wexSnapRegs[i]);
+}
+uint32_t wexSnapMicros(uint64_t since) {
+	uint64_t now, ns;
+	clock_get_uptime(&now);
+	absolutetime_to_nanoseconds(now - since, &ns);
+	return uint32_t(ns / 1000);
+}
+}
+#endif
+
 void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	// This must precede tglLoadHDMIWiring, tglPrepareMMIOUC and TGL FIA reads.
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
+	// Opt-in workaround: on some TGL-H GT1 parts (seen on i7-11850H, physical 9A60) a GPU_TICKS
+	// (0x2910) read hangs the machine with a machine check. The donor treats 0 as "no sample".
+	tglSkipGPUTicks=panelOption("-wex-skip-gputicks");
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeSkipGPUTicks",tglSkipGPUTicks);
+	tglEDPMaxLanes=panelOption("-wex-edp-max-lanes");
+	tglEDPClockOrder=panelOption("-wex-edp-clock-order");
+	tglEDPKeepDeeper=checkKernelArgument("-wex-edp-keep-deeper");
+	tglEDPDSCOff=panelOption("-wex-edp-dsc-off");
+	tglEDPCRWait=panelOption("-wex-edp-cr-wait");
+	tglEDPRateSelect=panelOption("-wex-edp-rate-select");
+	tglEDPFirmwareOff=panelOption("-wex-edp-fw-off");
+	tglEDPPanelCycle=checkKernelArgument("-wex-edp-pps-cycle");
+	tglEDPLatePattern=panelOption("-wex-edp-tps-late");
+	tglEDPAuxHold=panelOption("-wex-edp-aux-hold");
+	tglEDPI915PPS=panelOption("-wex-edp-i915-pps");
+	tglEDPLateConfig=panelOption("-wex-edp-late-config");
+	tglEDPNoASSR=panelOption("-wex-edp-no-assr");
+	tglEDPODCC=panelOption("-wex-edp-odcc");
+	tglEDPRefreshModeset=panelOption("-wex-edp-refresh-modeset");
+	{
+		uint32_t flags = (tglEDPAuxHold ? 1U : 0U) | (tglEDPI915PPS ? 2U : 0U) | (tglEDPLateConfig ? 4U : 0U) | (tglEDPNoASSR ? 8U : 0U) | (tglEDPODCC ? 16U : 0U) | (tglEDPRefreshModeset ? 32U : 0U);
+		IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeEDPI915Flags", &flags, sizeof(flags));
+	}
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeEDPLatePattern",tglEDPLatePattern);
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeEDPPanelCycle",tglEDPPanelCycle);
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeEDPFirmwareOff",tglEDPFirmwareOff);
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeEDPRateSelect",tglEDPRateSelect);
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeEDPCRWait",tglEDPCRWait);
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeEDPDSCOff",tglEDPDSCOff);
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeTGLPLLTable",panelOption("-wex-tgl-pll-table"));
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeEDPKeepDeeper",tglEDPKeepDeeper);
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeEDPClockOrder",tglEDPClockOrder);
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeEDPMaxLanes",tglEDPMaxLanes);
     // ADLP_LOAD_ONLY_KERNEL: do not enter TGL MMIO/FIA, bootstrap or VM setup.
     const auto physicalEntry=XELP::deviceEntry(xeProfile.identity);
     adlpLoadOnly=physicalEntry && xeProfile.mobileDisplay13() &&
@@ -4703,6 +4780,22 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
                         if (mmio->getLength() >= 0x164294) {
                             const auto read = [&](uint32_t reg) { return *reinterpret_cast<volatile uint32_t *>(base + reg); };
                             captureTGLBootPanels(read);
+                            if (panelOption("-wex-tgl-edp-keep")) {
+                                // Local diagnostic: pipe A phase plus the PW1 registers capture() examines.
+                                static const uint32_t diagRegs[] {0x45404,0x70008,0x60400,0x60404,0x64000,0x46140,0x60540,
+                                    0x164280,0x46010,0x51004,0x164284,0x164288,0x70030,0x60030,0x60034,0x60040,0x60044,
+                                    0x6001c,0x60000,0x60004,0x60008,0x6000c,0x60010,0x60014,0x78000,0x78004};
+                                uint32_t diag[1 + arrsize(diagRegs)] {};
+                                diag[0] = __atomic_load_n(&tglBootPanels[0].phase, __ATOMIC_ACQUIRE);
+                                for (size_t i = 0; i < arrsize(diagRegs); ++i)
+                                    diag[1 + i] = (diagRegs[i] >= 0x78000 && !(diag[1] & 4)) ? 0xdeadU : read(diagRegs[i]);
+                                pci->setProperty("WEXBootCaptureRegs", diag, sizeof(diag));
+#ifdef KERNEL
+                                uint32_t snapBoot[wexSnapHeader + arrsize(wexSnapRegs)] {0xB007, 0, 0, 0};
+                                wexSnapFill(base, snapBoot);
+                                IORegistryEntry::getRegistryRoot()->setProperty("WEXSnapBoot", snapBoot, sizeof(snapBoot));
+#endif
+                            }
                         }
 
 						for (auto &reg : registers)
@@ -14209,7 +14302,9 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 			tglConnectionLock = IOSimpleLockAlloc();
 
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLPlatformNVRAMABIReady", tglPlatformNVRAMReady);
-			if (tglHDMIB) {
+			// Local experiment -wex-tgl-pll-table: the same r319 correction is needed by the
+			// internal eDP panel whenever the donor reprograms DPLL0 for a new link rate.
+			if (tglHDMIB || panelOption("-wex-tgl-pll-table")) {
 				// r319: the donor's combo PLL tables still contain ICL MMIO
 				// addresses. TGL moved DPLL0/1 CFGCR0/1 (Linux v6.12 i915_reg.h).
 				// Correct both reads and writes through the native tables; retain
@@ -15626,6 +15721,18 @@ bool XE::wrapTGLGetOSInformation(void *controller) {
  }
  auto config=reinterpret_cast<uint32_t *>(copy+0x20);
  platform=copy;self->tglHDMIWiringApplied=true;
+#ifdef KERNEL
+ {
+  // Local experiment -wex-edp-hbr: set the donor's platform flag bit 6 (WEG name
+  // FBDisableHighBitrateMode2). AppleIntelPort::getDPCDInfo then caps the link at
+  // 0x0a (HBR, 2.7G), the rate the GOP uses on this panel; tglPanelSourceCeiling agrees.
+  const bool hbr=checkKernelArgument("-wex-edp-hbr");
+  uint32_t flags[3] {*reinterpret_cast<uint32_t *>(copy+0xF8),0,hbr};
+  if(hbr)copy[0xF8]|=0x40;
+  flags[1]=*reinterpret_cast<uint32_t *>(copy+0xF8);
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXPlatformFlags",flags,sizeof(flags));
+ }
+#endif
  if(self->adlsDisplaySelected)IORegistryEntry::getRegistryRoot()->setProperty("ADLSDPWiringApplied",self->adlsWiring.dp,32);
  IORegistryEntry::getRegistryRoot()->setProperty("TGLHDMIWiringApplied",self->adlsDisplaySelected?self->adlsWiring.hdmi:self->tglHDMIWiring.hdmi,32);
  // Preserve the existing TC2 machine's diagnostic names for old collectors.
@@ -18537,7 +18644,17 @@ uint32_t XE::wrapTGLOptimalLaneCount(void *port, const void *timing, uint32_t bp
 	auto &lanes = *reinterpret_cast<uint32_t *>(p + 0x124);
 	r[5] = lanes; r[6] = *reinterpret_cast<uint32_t *>(p + 0x128);
 	r[7] = *reinterpret_cast<uint32_t *>(p + 0x550);
-	r[8] = lanes; r[9] = 0; r[11] = config[0];
+	r[9] = 0;
+	// Local experiment -wex-edp-max-lanes: like i915's eDP use_max_params and the GOP,
+	// train the internal panel on DDI A with the sink's maximum lane count.
+	if (callbackXE->tglEDPMaxLanes && config[0] == 0 && !p[0x117]) {
+		const uint32_t maxLanes = p[0x11] & 0x1f;
+		if ((maxLanes == 2 || maxLanes == 4) && lanes >= 1 && lanes < maxLanes) {
+			lanes = maxLanes;
+			r[9] = 1;
+		}
+	}
+	r[8] = lanes; r[11] = config[0];
 	static uint32_t sequence {};
 	r[10] = __sync_add_and_fetch(&sequence, 1);
 	char key[48]; snprintf(key, sizeof(key), "TGLOptimalLanesLast%u", static_cast<uint32_t>(r[10]) % 32);
@@ -19177,7 +19294,211 @@ uint32_t XE::wrapTGLTopDDC(void *fb, int connection, uint32_t block, uint32_t ty
 	return r;
 }
 
+#ifdef KERNEL
+// Local experiments (-wex-edp-aux-hold / -i915-pps / -late-config / -no-assr / -odcc): replace the
+// donor's Ice Lake eDP habits with the i915 Tiger Lake sequence (Linux v6.12 intel_ddi.c,
+// intel_pps.c, intel_dp_link_training.c, intel_combo_phy.c).
+struct TGLI915State {
+	bool auxRequested {true};
+	uint32_t auxForced {}, auxHidden {}, auxLast {};
+	bool panelOff {}, panelBusy {};
+	uint64_t offAt {};
+	uint32_t offs {}, ons {}, idleWaits {}, idleMax {}, delays {};
+	bool odccDone {}, roundOpen {};
+	void *roundPort {};
+	int roundIndex {-1};
+	uint8_t assr {};
+	uint32_t swallowed {};
+	uint32_t shadowSyncs {}, blcHolds {}, panelLogNext {};
+	uint32_t panelLog[16][4] {};
+} tglI915;
+
+static uint64_t tglI915Millis() {
+	uint64_t now, ns;
+	clock_get_uptime(&now);
+	absolutetime_to_nanoseconds(now, &ns);
+	return ns / 1000000ULL;
+}
+
+// exp12: the donor keeps PP_CONTROL in AppleIntelFramebufferController+0xD80 and always writes that
+// copy as a whole. hwSetPanelPower(0) (Wake -> Doze) clears bit 0 there. When something reads the
+// panel over AUX while the display is off, powerTGLPanelI915 turns the panel on in hardware only;
+// both hwSetPanelPower(2) calls of the next wake then return early (PP_STATUS already on) and the
+// EDP_BLC_ENABLE write of LightUpEDP stores 0x66: backlight on, PANEL_POWER_ON off, black screen.
+uint32_t *XE::panelControlCopyTGL(void *access) {
+	auto ctl = static_cast<uint8_t *>(callbackXE->tglObservationController);
+	// tglPanelPowerPropertyReady: hwSetPanelPower matched the known donor build byte for byte.
+	if (!ctl || !access || !callbackXE->tglPanelPowerPropertyReady ||
+		*reinterpret_cast<void **>(ctl + 0xC40) != access)
+		return nullptr;
+	return reinterpret_cast<uint32_t *>(ctl + 0xD80);
+}
+
+uint32_t XE::holdTGLPanelPower(void *access, uint32_t value) {
+	// The backlight enable never goes without PANEL_POWER_ON | PANEL_POWER_RESET (intel_pps_backlight_on
+	// only adds EDP_BLC_ENABLE to the live value).
+	if ((value & 5U) != 4U)
+		return value;
+	++tglI915.blcHolds;
+	value |= 3U;
+	if (auto copy = panelControlCopyTGL(access))
+		*copy |= 3U;
+	return value;
+}
+
+void XE::logTGLPanel(uint32_t reg, uint32_t value, uint32_t status) {
+	auto entry = tglI915.panelLog[tglI915.panelLogNext++ % 16];
+	entry[0] = static_cast<uint32_t>(tglI915Millis());
+	entry[1] = reg;
+	entry[2] = value;
+	entry[3] = status;
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXI915PanelLog", tglI915.panelLog, sizeof(tglI915.panelLog));
+	uint32_t counts[] {tglI915.panelLogNext, tglI915.shadowSyncs, tglI915.blcHolds};
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXI915PanelCounts", counts, sizeof(counts));
+}
+
+void XE::stepTGLI915Register(void *access, unsigned long reg, uint32_t value) {
+	auto self = callbackXE;
+	const auto read = [&](uint32_t r) { return FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead)(access, r); };
+	const auto write = [&](uint32_t r, uint32_t v) { FunctionCast(wrapTGLRegisterWrite, self->orgTGLRegisterWrite)(access, r, v); };
+	if (reg == 0x60540) {
+		auto buffer = read(0x64000);
+		if (buffer & 0x80000000U)
+			return; // DP_TP_CTL off while the buffer still runs: not the port disable sequence
+		if (self->tglEDPI915PPS) {
+			// disable_ddi_buf: DDI_BUF_CTL off, DP_TP_CTL off, intel_wait_ddi_buf_idle (8 us).
+			unsigned polls = 0;
+			while (!(buffer & 0x80U) && polls < 100) {
+				IODelay(1);
+				buffer = read(0x64000);
+				++polls;
+			}
+			++tglI915.idleWaits;
+			if (polls > tglI915.idleMax) tglI915.idleMax = polls;
+			uint32_t record[] {tglI915.idleWaits, polls, buffer, tglI915.idleMax};
+			IORegistryEntry::getRegistryRoot()->setProperty("WEXI915IdleWait", record, sizeof(record));
+		}
+		if (self->tglEDPODCC && !tglI915.odccDone) {
+			tglI915.odccDone = true;
+			// icl_combo_phys_init, display >= 12: TX_DW8_GRP ODCC_CLK_SEL | ODCC_CLK_DIV_SEL_DIV2,
+			// PCS_DW1_GRP DCC_MODE_SELECT = RUN_DCC_ONCE. The GOP leaves ODCC_CLK_SEL clear.
+			const auto dw8 = read(0x1628A0), pcs = read(0x162804);
+			write(0x1626A0, (dw8 & ~(3U << 29)) | (1U << 31) | (1U << 29));
+			write(0x162604, pcs & ~(3U << 20));
+			uint32_t record[] {dw8, read(0x1628A0), pcs, read(0x162804), buffer};
+			IORegistryEntry::getRegistryRoot()->setProperty("WEXI915ODCC", record, sizeof(record));
+		}
+		return;
+	}
+	if (reg == 0x46140 && self->tglEDPI915PPS) {
+		// intel_ddi_post_disable_dp (display >= 12): TRANS_CLK_SEL off, then intel_pps_vdd_on +
+		// intel_pps_off: PANEL_POWER_ON, PANEL_POWER_RESET, EDP_FORCE_VDD and EDP_BLC_ENABLE off together.
+		const auto buffer = read(0x64000), control = read(0xC7204), status = read(0xC7200);
+		if ((buffer & 0x80000000U) || !(control & 1U) || tglI915.panelBusy)
+			return;
+		write(0xC7204, control & ~0xFU);
+		logTGLPanel(0xC7204, control & ~0xFU, read(0xC7200));
+		tglI915.offAt = tglI915Millis();
+		tglI915.panelOff = true;
+		++tglI915.offs;
+		uint32_t record[] {tglI915.offs, status, control, buffer, read(0xC7200), static_cast<uint32_t>(tglI915.offAt), tglI915.auxForced};
+		char key[32];
+		snprintf(key, sizeof(key), "WEXI915PPSOff%u", tglI915.offs <= 6 ? tglI915.offs : 7U);
+		IORegistryEntry::getRegistryRoot()->setProperty(key, record, sizeof(record));
+	}
+}
+
+void XE::powerTGLPanelI915(void *port) {
+	using Display13FBMemory::field;
+	auto self = callbackXE;
+	auto &state = tglI915;
+	if (!state.panelOff || state.panelBusy)
+		return;
+	const auto access = field<void *>(port, 0x578);
+	if (!access || !self->orgTGLRegisterRead || !self->orgTGLRegisterWrite)
+		return;
+	state.panelBusy = true;
+	state.panelOff = false;
+	const auto read = [&](uint32_t r) { return FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead)(access, r); };
+	const auto write = [&](uint32_t r, uint32_t v) { FunctionCast(wrapTGLRegisterWrite, self->orgTGLRegisterWrite)(access, r, v); };
+	constexpr uint32_t ppStatus = 0xC7200, ppControl = 0xC7204;
+	constexpr uint32_t ppOn = 1U << 31, sequenceMask = 3U << 28, cycleActive = 1U << 27, stateMask = 0xFU;
+	const auto waitStatus = [&](uint32_t mask, uint32_t want, unsigned limit) {
+		auto status = read(ppStatus);
+		for (unsigned i = 0; i < limit && (status & mask) != want; ++i) {
+			IOSleep(1);
+			status = read(ppStatus);
+		}
+		return status;
+	};
+	const auto start = tglI915Millis();
+	uint32_t record[16] {};
+	record[0] = ++state.ons;
+	record[1] = read(ppStatus);
+	record[2] = read(ppControl);
+	// exp11: on Doze -> Wake prepareToEnterWake runs hwSetPanelPower(2) before the first AUX, so
+	// PANEL_POWER_ON is already set again and the panel never reads off: both waits below ran into
+	// their 5000-poll limit and kept the screen black for 12.6 s. The hardware holds the power cycle
+	// delay (PP_CONTROL[8:4] = 500 ms) by itself; only wait for the panel to report on.
+	const bool donorOn = (record[2] & 1U) != 0;
+	if (donorOn) {
+		record[3] = record[5] = 0xffffffffU;
+		record[4] = static_cast<uint32_t>(start - state.offAt);
+	} else {
+		// wait_panel_off (IDLE_OFF), then wait_panel_power_cycle: VBT T11-T12 500 ms from the end of
+		// power-off, then IDLE_CYCLE (hardware power cycle delay done).
+		record[3] = waitStatus(ppOn | sequenceMask, 0, 5000);
+		const auto offDone = tglI915Millis();
+		record[4] = static_cast<uint32_t>(offDone - state.offAt);
+		IOSleep(500);
+		record[5] = waitStatus(ppOn | sequenceMask | cycleActive | stateMask, 0, 5000);
+		record[6] = static_cast<uint32_t>(tglI915Millis() - offDone);
+	}
+	// intel_pps_on_unlocked: PANEL_POWER_ON | PANEL_POWER_RESET, wait_panel_on (IDLE_ON); the
+	// hardware holds the VBT T1-T3 (PP_ON_DELAYS) before it reports on.
+	const auto onAt = tglI915Millis();
+	write(ppControl, read(ppControl) | 3U);
+	if (auto copy = panelControlCopyTGL(access)) {
+		if ((*copy & 3U) != 3U)
+			++state.shadowSyncs;
+		*copy |= 3U;
+	}
+	record[7] = waitStatus(ppOn | sequenceMask | stateMask, ppOn | 8U, 5000);
+	record[8] = static_cast<uint32_t>(tglI915Millis() - onAt);
+	logTGLPanel(ppControl, read(ppControl), record[7]);
+	// intel_dp_set_power(D0): source OUI first, then D0 with up to 3 tries 1 ms apart.
+	uint8_t oui[3] {0x00, 0xaa, 0x01};
+	record[9] = wrapTGLWriteAUX(port, 0x300, oui, sizeof(oui));
+	uint8_t d0 = 1;
+	for (unsigned i = 0; i < 3; ++i) {
+		record[10] = wrapTGLWriteAUX(port, 0x600, &d0, 1);
+		record[11] = i + 1;
+		if (!record[10])
+			break;
+		IOSleep(1);
+	}
+	record[12] = read(ppControl);
+	record[13] = static_cast<uint32_t>(tglI915Millis() - start);
+	record[14] = state.auxForced;
+	record[15] = state.auxHidden;
+	char key[32];
+	snprintf(key, sizeof(key), "WEXI915PPSOn%u", record[0] <= 6 ? record[0] : 7U);
+	IORegistryEntry::getRegistryRoot()->setProperty(key, record, sizeof(record));
+	state.panelBusy = false;
+}
+#endif
+
 uint32_t XE::wrapTGLRegisterRead(void *access, unsigned long reg) {
+#ifdef KERNEL
+	// The donor checks AUX A off after each transfer; the request stays set underneath.
+	if (reg == 0x45444 && !tglI915.auxRequested && callbackXE->tglEDPAuxHold && callbackXE->tglActive &&
+		!callbackXE->adlsDisplaySelected) {
+		++tglI915.auxHidden;
+		return FunctionCast(wrapTGLRegisterRead, callbackXE->orgTGLRegisterRead)(access, reg) & ~3U;
+	}
+#endif
+	if (reg == 0x2910 && callbackXE->tglSkipGPUTicks)
+		return 0;
  if(comboClockAccess(access))reg=comboClockTransaction.translation.reg(reg,XELPComboClock::donorPC(callbackXE->framebufferClockImage,reinterpret_cast<uintptr_t>(__builtin_return_address(0))));
  const bool trace=tglTransitionRegister(reg);
  if(trace)tglTransitionRecord(35,false,access,reg,tglConnectionCaller(__builtin_return_address(0)),0);
@@ -19337,18 +19658,43 @@ uint32_t XE::wrapTGLGMBus(void *controller, uint32_t bus, uint32_t speed, void *
 	return result;
 }
 
+// Local diagnostic: why keepTGLBootLink returned before recording TGLBootDepthEnd.
+static void tglKeepEarly(uint32_t reason, uint32_t phase, uint32_t pipe) {
+    static uint32_t count {};
+    uint32_t record[] {__sync_add_and_fetch(&count, 1), reason, phase, pipe};
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXKeepEarly", record, sizeof(record));
+}
+
 bool XE::keepTGLBootLink(void *controller, void *fb, void *path, void *params,
                         const void *timing, void *scaler) {
     using Display13FBMemory::field;
     auto self = callbackXE;
     if (!fb || !path || !timing || !params || !controller || controller != self->tglObservationController ||
-        field<void *>(fb,0x1d0) != controller) return false;
+        field<void *>(fb,0x1d0) != controller) {
+#ifdef KERNEL
+        tglKeepEarly(1, 0, 0);
+#endif
+        return false;
+    }
     const auto pipe = field<uint32_t>(path,0x3640);
-    if (pipe >= 4) return false;
+    if (pipe >= 4) {
+#ifdef KERNEL
+        tglKeepEarly(2, 0, pipe);
+#endif
+        return false;
+    }
     auto &boot = tglBootPanels[pipe];
     unsigned phase = __atomic_load_n(&boot.phase,__ATOMIC_ACQUIRE);
-    if (phase == Finished || phase == Unseen) return false;
+    if (phase == Finished || phase == Unseen) {
+#ifdef KERNEL
+        tglKeepEarly(3, phase, pipe);
+#endif
+        return false;
+    }
     if (phase == Checking || !__atomic_compare_exchange_n(&boot.phase,&phase,Checking,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+#ifdef KERNEL
+        tglKeepEarly(4, phase, pipe);
+#endif
         endTGLBootMode(path);
         return false;
     }
@@ -19383,7 +19729,22 @@ bool XE::keepTGLBootLink(void *controller, void *fb, void *path, void *params,
     if (!readSink(sink)) return finish(5);
     uint32_t plan[0xf0/4];
     memcpy(plan,params,sizeof(plan));
-    if (!TGLEDPHandoff::propose(live,sink,timing,plan)) return finish(6);
+#ifdef KERNEL
+    const bool keepDeeper = self->tglEDPKeepDeeper;
+#else
+    const bool keepDeeper = false;
+#endif
+    if (!TGLEDPHandoff::propose(live,sink,timing,plan,keepDeeper)) {
+#ifdef KERNEL
+        // Local diagnostic: the terms propose() compares.
+        uint32_t why[] {live.func, plan[1], plan[3], plan[12], Display13FBMemory::field<uint16_t>(timing,0x88),
+            Display13FBMemory::field<uint16_t>(timing,0x8a), Display13FBMemory::field<uint16_t>(timing,0x8e),
+            Display13FBMemory::field<uint32_t>(timing,0x84), Display13FBMemory::field<uint16_t>(timing,0x90),
+            sink.symbolKHz, sink.lanes, sink.enhanced, sink.alternateReset, live.transport, live.source, plan[10]};
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXKeepProposeReject", why, sizeof(why));
+#endif
+        return finish(6);
+    }
     // paramsFbCompare compares the dither target even with dithering disabled.
     // Use the cached target for that comparison only. The partial modeset
     // copies the plan to the path, so publish the currently programmed value.
@@ -19428,6 +19789,24 @@ bool XE::wrapTGLRetainedMode(void *controller, void *fb, void *path, void *param
                              const void *timing, void *scaler) {
     auto self=callbackXE;
     const auto native=FunctionCast(wrapTGLRetainedMode,self->orgTGLRetainedMode);
+#ifdef KERNEL
+    if (tglDisplayTraceEnabled) {
+        // Local diagnostic: did the donor reach the hwRegsNeedUpdate site the keep path relies on?
+        static uint32_t calls {};
+        const auto ra = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+        const uint32_t pipe = path ? Display13FBMemory::field<uint32_t>(path,0x3640) : 0xffU;
+        uint32_t record[] {__sync_add_and_fetch(&calls, 1), ra == self->tglRetainedModeCaller,
+            controller != nullptr && controller == self->tglObservationController,
+            (fb && controller) ? uint32_t(Display13FBMemory::field<void *>(fb,0x1d0) == controller) : 0U, pipe,
+            pipe < 4 ? __atomic_load_n(&tglBootPanels[pipe].phase,__ATOMIC_ACQUIRE) : 0xffU,
+            static_cast<uint32_t>(ra - self->tglRetainedModeCaller)};
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXRetainedEntry", record, sizeof(record));
+        if (record[0] <= 8) {
+            char key[40]; snprintf(key, sizeof(key), "WEXRetainedEntry%u", record[0]);
+            IORegistryEntry::getRegistryRoot()->setProperty(key, record, sizeof(record));
+        }
+    }
+#endif
     if (reinterpret_cast<uintptr_t>(__builtin_return_address(0))!=self->tglRetainedModeCaller ||
         !controller || controller!=self->tglObservationController || !fb || !path || !timing || !params ||
         Display13FBMemory::field<void *>(fb,0x1d0)!=controller)
@@ -19440,8 +19819,48 @@ bool XE::wrapTGLRetainedMode(void *controller, void *fb, void *path, void *param
     // A successful native partial update leaves the firmware link eligible.
     // A forced retrain must end the handoff even before the native stop.
     const bool retrain = rgb && prepareDisplay12RGBMode(controller,path,mode,true);
-    if (!rgb || retrain) endTGLBootMode(path);
-    return retrain;
+    // exp10: an internal eDP refresh change keeps every compared timing field;
+    // only the stream M/N moves. Ask for the complete native modeset instead.
+    const bool refresh = !retrain && self->tglEDPRefreshModeset && refreshTGLPanelStream(path,mode);
+    if (!rgb || retrain || refresh) endTGLBootMode(path);
+    return retrain || refresh;
+}
+
+// paramsClockCompare (0x4F2D6) compares the stream M/N only when the port type
+// (config[2]) is 1, external DP. The internal eDP is type 0, so a refresh change
+// with identical totals (2560x1440 40 Hz 161.92 MHz <-> 165 Hz 667.9 MHz, both
+// 2735x1480) is judged equal: hwSetMode takes the partial path, copies the new
+// CRTCParams to path+0x128 and never reprograms TRANS DATA/LINK M/N, so the
+// panel keeps the old refresh rate while IOFB reports the new pixel clock.
+// SetupDPSSTTimings (0x4C489..0x4C496) fills CRTCParams 0x38/0x3C LINK M/N and
+// 0x40/0x44 DATA M/N. A difference against the copy of the programmed stream
+// returns true and the donor runs disableDisplay + LightUpEDP, the same path as
+// the boot modeset, which retrains the link.
+bool XE::refreshTGLPanelStream(void *path, const uint32_t *mode) {
+    using Display13FBMemory::field;
+    if (!path || !mode)
+        return false;
+    const auto ddi = tglPanelDepthPort(field<void *>(path,0x3648));
+    if (ddi > 1)
+        return false;
+    const auto live = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(path)+0x128);
+    bool changed = false;
+    for (unsigned i = 0x38/4; i <= 0x44/4; ++i)
+        changed |= mode[i] != live[i];
+#ifdef KERNEL
+    static uint32_t calls {}, changes {};
+    uint32_t record[] {__sync_add_and_fetch(&calls,1), ddi, changed, field<uint32_t>(path,0x3640),
+        live[0x38/4], mode[0x38/4], live[0x40/4], mode[0x40/4]};
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPRefreshModeset",record,sizeof(record));
+    if (changed) {
+        const auto n = __sync_add_and_fetch(&changes,1);
+        if (n <= 8) {
+            char key[40]; snprintf(key,sizeof(key),"WEXEDPRefreshModeset%u",n);
+            IORegistryEntry::getRegistryRoot()->setProperty(key,record,sizeof(record));
+        }
+    }
+#endif
+    return changed;
 }
 
 // Translate the native request before comparison. Only the retained phase
@@ -20759,7 +21178,29 @@ volatile uint8_t *XE::tglClockOrderTarget(void *controller, void *port, void *pa
 	auto p = static_cast<uint8_t *>(port), f = static_cast<uint8_t *>(fb), d = static_cast<uint8_t *>(path);
 	auto config = *reinterpret_cast<uint32_t **>(p + 0x548);
 	auto access = *reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(controller) + 0xC40);
-	if (!config || !callbackXE->tglDPSSTMode(config[0],*reinterpret_cast<uint32_t *>(p + 0x550)) || config[2] != 1 || p[0x117] || f[0x1E8] || f[0x1EA] || *reinterpret_cast<uint32_t *>(d + 0x3640) >= 3 ||
+	if (!config) return nullptr;
+	// Local experiment -wex-edp-clock-order: i915 intel_ddi_post_disable_dp (display >= 12,
+	// "From TGL spec") turns the transcoder clock off only after DDI_BUF/DP_TP_CTL are off and idle.
+	// Upstream applies that order to external DP SST only; also apply it to the Combo eDP panel.
+#ifdef KERNEL
+	XELP::Display12SSTRoute panelRoute;
+	const bool panel = callbackXE->tglEDPClockOrder && config[2] == 0 && config[0] < 2 &&
+		callbackXE->tglSSTRoutes().resolve(config[0], 0, *reinterpret_cast<uint32_t *>(p + 0x550), panelRoute) && panelRoute.panel;
+	if (callbackXE->tglEDPClockOrder && config[2] == 0) {
+		// Local diagnostic: which admission term rejects the panel, if any.
+		static uint32_t checks {};
+		uint32_t record[] {__sync_add_and_fetch(&checks, 1), panel, config[0], *reinterpret_cast<uint32_t *>(p + 0x550),
+			p[0x117], f[0x1E8], f[0x1EA], *reinterpret_cast<uint32_t *>(d + 0x3640),
+			*reinterpret_cast<void **>(d + 0x3648) == port, *reinterpret_cast<void **>(d + 0x32B0) == fb,
+			*reinterpret_cast<void **>(f + 0x1D0) == controller, access != nullptr,
+			access && *reinterpret_cast<void **>(p + 0x578) == access, access && *reinterpret_cast<void **>(f + 0x4A40) == access,
+			access ? *reinterpret_cast<uint32_t *>(access + 0x60) : 0U};
+		IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPClockOrderCheck", record, sizeof(record));
+	}
+#else
+	const bool panel = false;
+#endif
+	if ((!panel && (!callbackXE->tglDPSSTMode(config[0],*reinterpret_cast<uint32_t *>(p + 0x550)) || config[2] != 1)) || p[0x117] || f[0x1E8] || f[0x1EA] || *reinterpret_cast<uint32_t *>(d + 0x3640) >= 3 ||
 		*reinterpret_cast<void **>(d + 0x3648) != port || *reinterpret_cast<void **>(d + 0x32B0) != fb ||
 		*reinterpret_cast<void **>(f + 0x1D0) != controller || !access ||
 		*reinterpret_cast<void **>(p + 0x578) != access || *reinterpret_cast<void **>(f + 0x4A40) != access ||
@@ -21451,7 +21892,78 @@ void XE::tglObserveScanout(void *fb, void *plane, uint32_t event, bool done, uin
 // Capture native upload and, at its final write, read it back under native lock.
 // Per-thread slots span the synchronous gamma call; publication is after it has
 // returned and released its native register lock. Upload and readback stay separate.
+#ifdef KERNEL
+// Local experiment -wex-edp-fw-off. The GOP drives the panel through pipe A with DSC; on TGL
+// the pipe A VDSC engine (DSS_CTL1/2 at 0x78000/0x78004) is in power well 2. Early in its
+// start the donor drops the PW2 requests while that stream is still running, and transcoder A
+// is later found with its enable cleared but its state bit stuck (TRANSCONF 0x40000024) during
+// eDP training. i915 instead keeps PW2 for the read-out DSC state and, in its full modeset,
+// disables the transcoder, waits for TRANSCONF_STATE_ENABLE to clear (intel_wait_for_pipe_off,
+// 100 ms) and writes DSS_CTL1/2 = 0 (intel_dsc_disable) before the power well is released.
+// This does the same once, right before the first write that clears a PW2 request.
+void XE::stopTGLFirmwarePipe(void *access, unsigned long reg, uint32_t value, void *caller) {
+	auto self = callbackXE;
+	static bool done {};
+	if (done || !access || !self->tglActive || self->adlsDisplaySelected ||
+		!self->orgTGLRegisterRead || !self->orgTGLRegisterWrite)
+		return;
+	const auto read = [&](uint32_t r) { return FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead)(access, r); };
+	const auto write = [&](uint32_t r, uint32_t v) { FunctionCast(wrapTGLRegisterWrite, self->orgTGLRegisterWrite)(access, r, v); };
+	const auto wells = read(0x45404);
+	if (wells == 0xFFFFFFFFU || !(wells & 4)) // PW2 already off: the VDSC registers are not accessible.
+		return;
+	done = true;
+	const auto conf = read(0x70008), func = read(0x60400), dss1 = read(0x78000), dss2 = read(0x78004);
+	uint32_t after = conf, polls = 0, dss1After = dss1, dss2After = dss2, stopped = 0;
+	// Transcoder A enabled, its DDI function on DDI A, and pipe A VDSC (left or right branch) on.
+	const bool firmwarePipe = conf != 0xFFFFFFFFU && (conf & 0x80000000U) && (func & 0x80000000U) &&
+		((func >> 27) & 0xF) == 1 && dss2 != 0xFFFFFFFFU && (dss2 & 0x80008000U);
+	if (firmwarePipe) {
+		write(0x70008, conf & ~0x80000000U);
+		for (; polls < 1000; ++polls) {
+			after = read(0x70008);
+			if (!(after & 0x40000000U))
+				break;
+			IODelay(100);
+		}
+		stopped = !(after & 0x40000000U);
+		if (stopped) {
+			write(0x78000, 0);
+			write(0x78004, 0);
+			dss1After = read(0x78000);
+			dss2After = read(0x78004);
+		}
+	}
+	uint32_t record[] {static_cast<uint32_t>(reg), value, wells, conf, after, polls, stopped, func,
+		dss1, dss2, dss1After, dss2After, firmwarePipe, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(caller))};
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPFirmwareOff", record, sizeof(record));
+}
+#endif
+
 void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
+#ifdef KERNEL
+	if (callbackXE->tglActive && !callbackXE->adlsDisplaySelected) {
+		if (reg == 0x45444 && callbackXE->tglEDPAuxHold) {
+			// i915 (display < 14) holds the AUX power domain for the whole DP/eDP main-link lifetime
+			// (main_link_aux_power_domain_get). The donor drops AUX A after every transfer, which moves
+			// PORT_CL_DW12 from 0x90 (GOP, i915) to 0xC0 while the panel tries to lock the link.
+			tglI915.auxRequested = (value & 2) != 0;
+			tglI915.auxLast = value;
+			if (!(value & 2)) {
+				value |= 2;
+				++tglI915.auxForced;
+			}
+		} else if ((reg == 0xC7208 || reg == 0xC720C) && callbackXE->tglEDPI915PPS) {
+			// i915 programs the VBT sequence on this panel: T1+T3 200 ms / T8 0.1 ms, T10 50 ms / T9 0.1 ms.
+			value = reg == 0xC7208 ? 0x07D00001U : 0x01F40001U;
+			++tglI915.delays;
+		} else if (reg == 0xC7204 && callbackXE->tglEDPI915PPS) {
+			value = holdTGLPanelPower(access, value);
+		}
+	}
+	if ((reg == 0x45400 || reg == 0x45404) && !(value & 8) && callbackXE->tglEDPFirmwareOff)
+		stopTGLFirmwarePipe(access, reg, value, __builtin_return_address(0));
+#endif
 	if (callbackXE->tglActive && callbackXE->tglComboPLLFractionCaller &&
 		reinterpret_cast<uintptr_t>(__builtin_return_address(0)) == callbackXE->tglComboPLLFractionCaller) {
 		auto ctl = static_cast<uint8_t *>(callbackXE->tglObservationController);
@@ -21489,6 +22001,16 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
  const bool trace=tglTransitionRegister(reg);
  if(trace)tglTransitionRecord(36,false,access,reg,tglConnectionCaller(__builtin_return_address(0)),value);
 	FunctionCast(wrapTGLRegisterWrite, callbackXE->orgTGLRegisterWrite)(access, reg, value);
+#ifdef KERNEL
+	if (callbackXE->tglActive && !callbackXE->adlsDisplaySelected && callbackXE->orgTGLRegisterRead &&
+		((reg == 0x46140 && !value && callbackXE->tglEDPI915PPS) ||
+		 (reg == 0x60540 && !(value & 0x80000000U) && (callbackXE->tglEDPI915PPS || callbackXE->tglEDPODCC))))
+		stepTGLI915Register(access, reg, value);
+	if (callbackXE->tglActive && !callbackXE->adlsDisplaySelected && callbackXE->orgTGLRegisterRead &&
+		callbackXE->tglEDPI915PPS && (reg == 0xC7204 || reg == 0xC8250))
+		logTGLPanel(static_cast<uint32_t>(reg), value,
+			FunctionCast(wrapTGLRegisterRead, callbackXE->orgTGLRegisterRead)(access, 0xC7200));
+#endif
  // Sample PWM only at a native duty write while its caller owns power.
  // IORegistry reads consume this receipt; they never touch live MMIO.
  if(callbackXE->tglActive && reg==0xC8258 && callbackXE->orgTGLRegisterRead) {
@@ -22469,18 +22991,328 @@ uint32_t XE::programTGLPanelRate(void *port,const uint8_t *bytes) {
     return 0;
 }
 
+namespace {
+// Local experiment -wex-edp-rate-select. On this TGL laptop (sink OUI Parade) the GOP and i915
+// both select the eDP rate with LINK_RATE_SET (0x115) and never write LINK_BW_SET; i915 re-reads
+// SUPPORTED_LINK_RATES right before (WaEdpLinkRateDataReload: a Parade PS8461E MUX snoops that
+// read to run in jitter-cleaning mode and forgets it when powered down). The donor writes
+// LINK_BW_SET instead. This path replaces only that write and keeps LINK_BW_SET untouched.
+struct TGLRateSelectState {
+	void *port {};
+	uint8_t link[2] {};
+	bool applied {};
+	uint32_t sequence {}, faked {};
+} tglRateSelect;
+}
+
+#ifdef KERNEL
+// Local experiment -wex-edp-tps-late. i915 (intel_dp_prepare_link_train / intel_dp_set_link_train)
+// enables DP_TP_CTL with TPS1 and DDI_BUF_CTL first and waits for the buffer to leave idle; only
+// then it reloads SUPPORTED_LINK_RATES (WaEdpLinkRateDataReload for the Parade PS8461E MUX),
+// writes DOWNSPREAD_CTRL + 8b/10b, LANE_COUNT_SET, LINK_RATE_SET and finally TRAINING_PATTERN_SET
+// together with TRAINING_LANEx_SET in one 5-byte write. The donor writes TRAINING_PATTERN_SET
+// before its source pattern call, so the sink (and the snooping MUX) start clock recovery on an
+// idle link. The donor's pattern write is held back and sent from here once the source is up.
+struct TGLLatePatternState {
+	void *port {};
+	uint8_t pattern {}, downspread {};
+	bool pending {}, flushing {};
+	uint32_t deferred {}, dropped {}, flushed {}, waited {};
+} tglLatePattern;
+
+void XE::flushTGLLatePattern(void *port, unsigned where) {
+	using Display13FBMemory::field;
+	auto &state = tglLatePattern;
+	if (!state.pending || state.flushing || port != state.port)
+		return;
+	// exp8 (diagboot9) showed the donor's pattern call enables only DP_TP_CTL; DDI_BUF_CTL is
+	// enabled afterwards, in its lane-set step right before the 0x103 write. Keep the pattern held
+	// until the buffer is on.
+	if (where == 1) {
+		const auto access = field<void *>(port, 0x578);
+		if (!access || !callbackXE->orgTGLRegisterRead ||
+			!(FunctionCast(wrapTGLRegisterRead, callbackXE->orgTGLRegisterRead)(access, 0x64000) & 0x80000000U)) {
+			++state.waited;
+			return;
+		}
+	}
+	state.pending = false;
+	state.flushing = true;
+	auto self = callbackXE;
+	uint64_t start;
+	clock_get_uptime(&start);
+	uint32_t record[20] {};
+	record[0] = ++state.flushed;
+	record[17] = 0xffffffffU;
+	record[1] = where;
+	record[2] = state.pattern;
+	record[6] = record[7] = record[8] = record[9] = record[10] = 0xffffffffU;
+	const auto access = field<void *>(port, 0x578);
+	if (access && self->orgTGLRegisterRead) {
+		const auto read = [&](uint32_t r) { return FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead)(access, r); };
+		// intel_wait_ddi_buf_active: DDI_BUF_IS_IDLE (bit7) clears once the buffer drives the link.
+		uint32_t buffer = read(0x64000);
+		unsigned polls = 0;
+		while ((buffer & 0x80000000U) && (buffer & 0x80U) && polls < 100) {
+			IODelay(10);
+			buffer = read(0x64000);
+			++polls;
+		}
+		record[3] = buffer;
+		record[4] = polls;
+		record[5] = read(0x60540);
+	}
+	const bool clockRecovery = (state.pattern & 0xF) == 1;
+	if (clockRecovery && tglRateSelect.applied && tglRateSelect.port == port) {
+		EDPTrainingRate::RateTable rates;
+		record[6] = wrapTGLReadAUX(port, EDPTrainingRate::supportedLinkRates, rates.bytes, sizeof(rates.bytes));
+		int index = record[6] ? -1 : rates.slotFor(tglRateSelect.link[0]);
+		// The reload is for the Parade mux; if it fails, still configure the sink from the earlier table.
+		if (index < 0 && tglI915.roundOpen) index = tglI915.roundIndex;
+		record[7] = static_cast<uint32_t>(index);
+		if (index >= 0) {
+			if (tglI915.roundOpen || callbackXE->tglEDPNoASSR) {
+				uint8_t assr = callbackXE->tglEDPNoASSR ? 0 : tglI915.assr;
+				record[17] = wrapTGLWriteAUX(port, 0x10a, &assr, 1);
+			}
+			uint8_t spread[2] {state.downspread, 1};
+			record[8] = wrapTGLWriteAUX(port, 0x107, spread, sizeof(spread));
+			uint8_t lanes = tglRateSelect.link[1];
+			record[9] = wrapTGLWriteAUX(port, EDPTrainingRate::laneCountSet, &lanes, 1);
+			uint8_t select = static_cast<uint8_t>(index);
+			record[10] = wrapTGLWriteAUX(port, EDPTrainingRate::linkRateSet, &select, 1);
+		}
+	}
+	// TPS1 starts from vswing/pre-emphasis level 0 on every lane, as the donor's own first lane set does.
+	uint8_t set[5] {state.pattern, 0, 0, 0, 0};
+	record[11] = wrapTGLWriteAUX(port, 0x102, set, clockRecovery ? 5 : 1);
+	record[12] = static_cast<uint32_t>(wexSnapMicros(start));
+	record[13] = state.deferred;
+	record[14] = state.dropped;
+	record[15] = state.downspread;
+	record[16] = state.waited;
+	record[18] = tglI915.swallowed;
+	record[19] = tglI915.auxForced;
+	tglI915.roundOpen = false;
+	char key[40];
+	snprintf(key, sizeof(key), "WEXEDPLatePattern%u", record[0] <= 8 ? record[0] : 9U);
+	IORegistryEntry::getRegistryRoot()->setProperty(key, record, sizeof(record));
+	state.flushing = false;
+}
+#endif
+
+#ifdef KERNEL
+// Local experiment -wex-edp-pps-cycle. Every successful Linux training on this panel follows a
+// full i915 eDP disable/enable: sink D3 (0x600 = 2), panel power off (intel_pps_off_unlocked),
+// the T11-T12 power cycle (VBT 500 ms), panel power on (intel_pps_on_unlocked, VBT T1-T3 200 ms),
+// source OUI 0x300 = 00 aa 01, sink D0. The donor retrains the panel without any of these. This
+// runs once, at the start of the first training round, while the source link is down.
+void XE::cycleTGLPanel(void *port) {
+	using Display13FBMemory::field;
+	auto self = callbackXE;
+	const auto access = field<void *>(port,0x578);
+	if (!access || !self->orgTGLRegisterRead || !self->orgTGLRegisterWrite)
+		return;
+	const auto read = [&](uint32_t r) { return FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead)(access, r); };
+	const auto write = [&](uint32_t r, uint32_t v) { FunctionCast(wrapTGLRegisterWrite, self->orgTGLRegisterWrite)(access, r, v); };
+	constexpr uint32_t ppStatus = 0xC7200, ppControl = 0xC7204;
+	constexpr uint32_t ppOn = 1U << 31, sequenceMask = 3U << 28, cycleActive = 1U << 27, stateMask = 0xFU;
+	uint64_t start;
+	clock_get_uptime(&start);
+	const auto elapsed = [&] { return wexSnapMicros(start) / 1000; };
+	const auto waitStatus = [&](uint32_t mask, uint32_t value) {
+		uint32_t status = read(ppStatus);
+		for (unsigned i = 0; i < 2000 && (status & mask) != value; ++i) {
+			IOSleep(1);
+			status = read(ppStatus);
+		}
+		return status;
+	};
+	uint32_t record[20] {};
+	record[0] = read(ppStatus);
+	const auto control = read(ppControl);
+	record[1] = control;
+	uint8_t d3 = 2;
+	record[2] = wrapTGLWriteAUX(port, 0x600, &d3, 1);
+	// Panel power and forced VDD off together, as i915 does ("some panels get very unhappy").
+	write(ppControl, control & ~0xFU);
+	record[3] = waitStatus(ppOn | sequenceMask, 0);
+	record[4] = elapsed();
+	const auto offAt = record[4];
+	if (record[3] & ppOn) {
+		// Power did not go down: put the donor's control value back and train as before.
+		write(ppControl, control);
+		record[19] = 1;
+	} else {
+		IOSleep(500);
+		record[5] = waitStatus(ppOn | sequenceMask | cycleActive | stateMask, 0);
+		record[6] = elapsed() - offAt;
+		const auto onAt = elapsed();
+		write(ppControl, (control & ~0xCU) | 3U); // PANEL_POWER_ON | PANEL_POWER_RESET; backlight stays as the donor left it (off)
+		record[7] = waitStatus(ppOn | sequenceMask | stateMask, ppOn | 8U);
+		record[8] = elapsed() - onAt;
+		// The donor programs a shorter PP_ON_DELAYS than the VBT; give the panel the VBT T1-T3.
+		if (record[8] < 200)
+			IOSleep(200 - record[8]);
+		uint8_t oui[3] {0x00, 0xaa, 0x01};
+		record[9] = wrapTGLWriteAUX(port, 0x300, oui, sizeof(oui));
+		uint8_t d0 = 1;
+		for (unsigned i = 0; i < 3; ++i) { // i915 intel_dp_set_power retries D0
+			record[10] = wrapTGLWriteAUX(port, 0x600, &d0, 1);
+			record[11] = i + 1;
+			if (!record[10])
+				break;
+			IOSleep(1);
+		}
+		IOSleep(1);
+		uint8_t power = 0xff;
+		record[12] = wrapTGLReadAUX(port, 0x600, &power, 1);
+		record[13] = power;
+		uint8_t revision = 0xff;
+		record[14] = wrapTGLReadAUX(port, 0x000, &revision, 1);
+		record[15] = revision;
+	}
+	record[16] = read(ppStatus);
+	record[17] = read(ppControl);
+	record[18] = elapsed();
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPPanelCycle", record, sizeof(record));
+}
+#endif
+
+bool XE::selectTGLPanelRate(void *port,const uint8_t *link,void *caller,uint32_t &result) {
+	auto self = callbackXE;
+	if (!self->tglEDPRateSelect || !port || !link || !link[0])
+		return false;
+	if (const auto ddi = self->tglTrainingPanel(port); ddi >= 2) {
+#ifdef KERNEL
+		// Not the internal panel (or its wiring is not known yet): the donor write runs unchanged.
+		static uint32_t skipped {};
+		uint32_t record[] {++skipped, ddi, link[0], link[1], self->tglTrainingRateReady};
+		IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPRateSelectSkip",record,sizeof(record));
+#endif
+		return false;
+	}
+#ifdef KERNEL
+	static bool cycled {};
+	if (self->tglEDPPanelCycle && !cycled) {
+		cycled = true;
+		cycleTGLPanel(port);
+	}
+#endif
+#ifdef KERNEL
+	const bool late = self->tglEDPLateConfig && self->tglEDPLatePattern;
+	if (late) {
+		// intel_dp_init_lttpr_and_dprx_caps (eDP: no LTTPR): receiver caps re-read before training.
+		uint8_t caps[15];
+		static uint32_t capsRecord[2] {};
+		capsRecord[0] = wrapTGLReadAUX(port, 0x000, caps, sizeof(caps));
+		capsRecord[1] = caps[0];
+		IORegistryEntry::getRegistryRoot()->setProperty("WEXI915Caps", capsRecord, sizeof(capsRecord));
+	}
+#else
+	const bool late = false;
+#endif
+	EDPTrainingRate::RateTable rates;
+	const auto read = wrapTGLReadAUX(port,EDPTrainingRate::supportedLinkRates,rates.bytes,sizeof(rates.bytes));
+	const int index = read ? -1 : rates.slotFor(link[0]);
+	uint32_t lanesResult = 0xffffffffU, selectResult = 0xffffffffU;
+	if (index >= 0 && late) {
+#ifdef KERNEL
+		// LANE_COUNT_SET, LINK_RATE_SET, DOWNSPREAD_CTRL + coding go out from flushTGLLatePattern.
+		lanesResult = selectResult = 0;
+		result = 0;
+		tglI915.roundOpen = true;
+		tglI915.roundIndex = index;
+		tglI915.roundPort = port;
+		tglRateSelect.port = port;
+		tglRateSelect.link[0] = link[0];
+		tglRateSelect.link[1] = link[1];
+#endif
+	} else if (index >= 0) {
+		uint8_t lanes = link[1];
+		lanesResult = sendTGLAUXWrite(port,EDPTrainingRate::laneCountSet,&lanes,1,caller);
+		if (!lanesResult) {
+			uint8_t select = static_cast<uint8_t>(index);
+			selectResult = sendTGLAUXWrite(port,EDPTrainingRate::linkRateSet,&select,1,caller);
+		}
+		result = lanesResult ? lanesResult : selectResult;
+#ifdef KERNEL
+		if (!result && self->tglEDPPanelCycle) {
+			// i915 writes DOWNSPREAD_CTRL and MAIN_LINK_CHANNEL_CODING_SET (8b/10b) together;
+			// the donor writes only 0x107. Its own 0x107 write follows.
+			uint8_t coding = 1;
+			static uint32_t codingResult {};
+			codingResult = sendTGLAUXWrite(port,0x108,&coding,1,caller);
+			IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPCodingSet",&codingResult,sizeof(codingResult));
+		}
+#endif
+		tglRateSelect.port = port;
+		tglRateSelect.link[0] = link[0];
+		tglRateSelect.link[1] = link[1];
+	}
+	// Without a matching table entry the donor's own LINK_BW_SET write runs unchanged.
+	tglRateSelect.applied = index >= 0 && !result;
+	const auto sequence = ++tglRateSelect.sequence;
+#ifdef KERNEL
+	uint32_t record[] {sequence, link[0], link[1], read, static_cast<uint32_t>(index), lanesResult, selectResult, tglRateSelect.faked};
+	char key[48];
+	snprintf(key,sizeof(key),"WEXEDPRateSelect%u",sequence <= 8 ? sequence : 9U);
+	IORegistryEntry::getRegistryRoot()->setProperty(key,record,sizeof(record));
+#endif
+	return index >= 0;
+}
+
 uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t length) {
 	auto caller = __builtin_return_address(0);
+#ifdef KERNEL
+	if (tglI915.panelOff && callbackXE->tglEDPI915PPS && callbackXE->tglTrainingPanel(port) < 2)
+		powerTGLPanelI915(port);
+#endif
 	if (const auto staged = stagedTGLTrainingCaps(port,address,length,reinterpret_cast<uintptr_t>(caller))) {
 		memcpy(data,staged,length);
 		captureTGLTrainingCaps(port,address,data,length,reinterpret_cast<uintptr_t>(caller),0);
 		return 0;
 	}
+#ifdef KERNEL
+	if (address == 0x202 && tglLatePattern.pending)
+		flushTGLLatePattern(port, 4);
+#endif
 	tglDPCDRecord(port, address, data, length, false, false, 0, caller);
+#ifdef KERNEL
+	const bool snap = wexSnap.armed && port == wexSnap.port && address == 0x202;
+	if (snap && !wexSnap.reads && callbackXE->tglEDPCRWait) IODelay(20000);
+#endif
 	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 0, port, [&] {
 		return FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, address, data, length);
 	});
+#ifdef KERNEL
+	if (snap) {
+		const auto n = ++wexSnap.reads;
+		if (wexSnap.round <= 2 && (n == 1 || n == 5)) {
+			uint32_t out[wexSnapHeader + arrsize(wexSnapRegs)] {};
+			uint32_t status = 0;
+			if (data && length >= 4) memcpy(&status, data, 4);
+			out[0] = (wexSnap.round << 8) | n;
+			out[1] = wexSnapMicros(wexSnap.t0);
+			out[2] = status;
+			out[3] = r;
+			wexSnapFill(wexSnap.base, out);
+			char key[32];
+			snprintf(key, sizeof(key), "WEXSnapR%uN%u", wexSnap.round, n);
+			IORegistryEntry::getRegistryRoot()->setProperty(key, out, sizeof(out));
+		}
+	}
+#endif
 	tglDPCDRecord(port, address, data, length, false, true, r, caller);
+#ifdef KERNEL
+	// -wex-edp-rate-select leaves LINK_BW_SET as the GOP set it (i915 does the same). The
+	// trace above keeps the sink's real byte; the donor sees the rate code it trained with.
+	if (!r && data && tglRateSelect.applied && port == tglRateSelect.port &&
+		address <= EDPTrainingRate::linkBWSet && address + length > EDPTrainingRate::linkBWSet) {
+		static_cast<uint8_t *>(data)[EDPTrainingRate::linkBWSet - address] = tglRateSelect.link[0];
+		++tglRateSelect.faked;
+	}
+#endif
 	captureTGLTrainingCaps(port,address,data,length,reinterpret_cast<uintptr_t>(caller),r);
 	return r;
 }
@@ -22492,6 +23324,53 @@ uint32_t XE::wrapTGLWriteAUX(void *port, uint32_t address, void *data, uint32_t 
 uint32_t XE::sendTGLAUXWrite(void *port,uint32_t address,void *data,uint32_t length,void *caller) {
 	if (rejectTGLRefreshWrite(port,address,data,length,reinterpret_cast<uintptr_t>(caller)))
 		return uint32_t(kIOReturnNotReady);
+#ifdef KERNEL
+	if (tglI915.panelOff && callbackXE->tglEDPI915PPS && callbackXE->tglTrainingPanel(port) < 2)
+		powerTGLPanelI915(port);
+	uint8_t assrOff = 0;
+	if (data && length == 1 && !tglLatePattern.flushing) {
+		const auto byte = static_cast<const uint8_t *>(data)[0];
+		if ((address == 0x107 || address == 0x10a) && tglI915.roundOpen && port == tglI915.roundPort) {
+			// Held for flushTGLLatePattern, which writes the link configuration after the source drives TPS1.
+			if (address == 0x107) tglLatePattern.downspread = byte;
+			else tglI915.assr = byte;
+			++tglI915.swallowed;
+			return 0;
+		}
+		if (address == 0x10a && callbackXE->tglEDPNoASSR) {
+			assrOff = byte & ~1U;
+			data = &assrOff;
+		}
+	}
+	if (address == EDPTrainingRate::linkBWSet && length == 2 && data && callbackXE->tglEDPRateSelect) {
+		uint32_t selected = 0;
+		if (selectTGLPanelRate(port,static_cast<const uint8_t *>(data),caller,selected))
+			return selected;
+	}
+	if (callbackXE->tglEDPLatePattern && data && length && !tglLatePattern.flushing) {
+		auto &state = tglLatePattern;
+		const auto bytes = static_cast<const uint8_t *>(data);
+		if (address <= 0x107 && address + length > 0x107)
+			state.downspread = bytes[0x107 - address];
+		if (address == 0x102 && length == 1 && (bytes[0] & 0xF) && callbackXE->tglTrainingPanel(port) < 2) {
+			if (state.pending) ++state.dropped;
+			state.port = port;
+			state.pattern = bytes[0];
+			state.pending = true;
+			++state.deferred;
+			return 0;
+		}
+		if (state.pending && port == state.port) {
+			if (address == 0x102) {
+				// The donor ends or restarts training before the pattern went out: drop it.
+				state.pending = false;
+				++state.dropped;
+			} else if (address >= 0x103 && address <= 0x106) {
+				flushTGLLatePattern(port, 3);
+			}
+		}
+	}
+#endif
 	tglDPCDRecord(port, address, data, length, true, false, 0, caller);
 	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&] {
 		return FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, address, data, length);
@@ -22501,6 +23380,10 @@ uint32_t XE::sendTGLAUXWrite(void *port,uint32_t address,void *data,uint32_t len
 }
 
 uint32_t XE::wrapTGLI2CAUX(void *port, uint32_t command, uint32_t *packet, uint32_t length, uint8_t flag) {
+#ifdef KERNEL
+ if (tglI915.panelOff && callbackXE->tglEDPI915PPS && callbackXE->tglTrainingPanel(port) < 2)
+  powerTGLPanelI915(port);
+#endif
  return tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady,2,port,[&] {
   return FunctionCast(wrapTGLI2CAUX,callbackXE->orgTGLI2CAUX)(port,command,packet,length,flag);
  });
@@ -22508,6 +23391,9 @@ uint32_t XE::wrapTGLI2CAUX(void *port, uint32_t command, uint32_t *packet, uint3
 
 uint32_t XE::wrapTGLTrainingPattern(void *path, uint32_t pattern) {
 	auto port = *reinterpret_cast<void **>(static_cast<uint8_t *>(path) + 0x3648);
+#ifdef KERNEL
+	if (pattern != 1 && port && port == wexSnap.port) wexSnap.armed = false;
+#endif
 	tglObserveActivation(callbackXE->tglObservationController, port, path, 1, false, pattern);
 	// TGL needs the transcoder clock and DDI route before enabling DP_TP_CTL.
 	// Donor LightUpDP writes TRANS_CLK_SEL only after linkTraining returns.
@@ -22541,6 +23427,53 @@ uint32_t XE::wrapTGLTrainingPattern(void *path, uint32_t pattern) {
 					(mainPower & mainMask) == mainMask && (ioPower & ioMask) == ioMask;
 				const auto read=[&](uint32_t reg){return *reinterpret_cast<volatile uint32_t *>(base+reg);};
 				const auto write=[&](uint32_t reg,uint32_t value){*reinterpret_cast<volatile uint32_t *>(base+reg)=value;};
+#ifdef KERNEL
+				if (callbackXE->tglEDPDSCOff && mapping.panel && powered) {
+					// Local experiment -wex-edp-dsc-off. The GOP may leave the panel decompressing
+					// (DSC_ENABLE 0x160 bit0); the donor's uncompressed stream then cannot decode.
+					// i915 clears it on disable. Pipe A VDSC lives in PW2 and is reset with it.
+					static uint32_t dscSeq {};
+					uint8_t cap = 0, before = 0xff, after = 0xff;
+					uint32_t rCap = wrapTGLReadAUX(port, 0x60, &cap, 1), rRead = 0xffffffffU, rWrite = 0xffffffffU, rAfter = 0xffffffffU;
+					if (!rCap && (cap & 1)) {
+						rRead = wrapTGLReadAUX(port, 0x160, &before, 1);
+						if (!rRead && (before & 1)) {
+							uint8_t value = before & ~1U;
+							rWrite = wrapTGLWriteAUX(port, 0x160, &value, 1);
+							rAfter = wrapTGLReadAUX(port, 0x160, &after, 1);
+						}
+					}
+					const bool pw2 = mainPower != 0xFFFFFFFFU && (mainPower & 4);
+					uint32_t dsc[] {__sync_add_and_fetch(&dscSeq, 1), cap, before, after, rCap, rRead, rWrite, rAfter, mainPower,
+						pw2 ? read(0x78000 + 0x200 * transcoder) : 0xdeadU, pw2 ? read(0x78004 + 0x200 * transcoder) : 0xdeadU};
+					IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPDSCOff", dsc, sizeof(dsc));
+					if (dsc[0] == 1) IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPDSCOffFirst", dsc, sizeof(dsc));
+				}
+#endif
+#ifdef KERNEL
+				if (mapping.panel && powered && size >= 0x164290) {
+					wexSnap.armed = false;
+					if (!wexSnap.round) {
+						// Sink link/power/PSR/display-control state before the first TPS1.
+						uint8_t dpcd[48];
+						memset(dpcd, 0xEE, sizeof(dpcd));
+						uint32_t failed = 0;
+						const struct { uint16_t address, offset, length; } items[] {
+							{0x100,0,16},{0x110,16,16},{0x170,32,1},{0x600,33,1},{0x700,34,4},{0x720,38,2},{0x2008,40,2},{0x00E,42,1}};
+						for (size_t i = 0; i < arrsize(items); ++i)
+							if (wrapTGLReadAUX(port, items[i].address, dpcd + items[i].offset, items[i].length)) failed |= 1U << i;
+						memcpy(dpcd + 44, &failed, sizeof(failed));
+						IORegistryEntry::getRegistryRoot()->setProperty("WEXDPCDSnap", dpcd, sizeof(dpcd));
+					}
+					wexSnap.port = port;
+					wexSnap.base = base;
+					wexSnap.size = size;
+					wexSnap.round++;
+					wexSnap.reads = 0;
+					clock_get_uptime(&wexSnap.t0);
+					wexSnap.armed = true;
+				}
+#endif
 				const auto programmed=XELP::SSTProgram::prepare(read,write,mapping.ddi,transcoder,lanes,powered);
 				const auto reason=programmed.reason;
 				const auto clockBefore=programmed.clockBefore,clockWanted=programmed.clockWanted,clockAfter=programmed.clockAfter;
@@ -22599,7 +23532,7 @@ uint32_t XE::wrapTGLTrainingPattern(void *path, uint32_t pattern) {
 				const auto read=[&](uint32_t off){return *reinterpret_cast<volatile uint32_t *>(base+off);};
 				const auto write=[&](uint32_t off,uint32_t value){*reinterpret_cast<volatile uint32_t *>(base+off)=value;};
 				const auto framing=XELP::SSTProgram::framing(read,write,transcoder,p[0x11A],
-					config[2]==0,callbackXE->tglSinkFramingReady,p[0x118],true);
+					config[2]==0,callbackXE->tglSinkFramingReady,callbackXE->tglEDPNoASSR ? 0U : p[0x118],true);
 				const auto before=framing.before,wanted=framing.wanted;
 				const auto activeSST=framing.active,alternateSR=framing.alternate;
 				uint64_t record[13] {}, uptime;
@@ -22614,6 +23547,10 @@ uint32_t XE::wrapTGLTrainingPattern(void *path, uint32_t pattern) {
 			}
 		}
 	}
+#ifdef KERNEL
+	if (!result && port && tglLatePattern.pending && port == tglLatePattern.port)
+		flushTGLLatePattern(port, 1);
+#endif
 	tglObserveActivation(callbackXE->tglObservationController, port, path, 1, true, result);
 	return result;
 }

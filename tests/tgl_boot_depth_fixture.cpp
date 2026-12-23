@@ -146,7 +146,7 @@ int main(int argc,char **argv) {
                                1499U<<16|1439U,1499U<<16|1439U,1450U<<16|1444U};
     for (unsigned i=0; i<6; ++i) registers[0x60000+4*i]=raster[i];
     tglBootPanels[0]={};
-    bootArgument="";
+    bootArgument="-wex-panel-manual";
     captureTGLBootPanels([](uint32_t)->uint32_t {assert(false && "default handoff read MMIO");return 0;});
     IODetailedTimingInformationV2 timing{};
     timing.horizontalActive=2560; timing.horizontalBlanking=140;

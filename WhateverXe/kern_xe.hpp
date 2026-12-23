@@ -580,6 +580,7 @@ private:
 	mach_vm_address_t orgTGLRetainedMode {}, tglRetainedModeCaller {};
 	static bool keepTGLBootLink(void *controller, void *fb, void *path, void *params, const void *timing, void *scaler);
 	static bool wrapTGLRetainedMode(void *, void *, void *, void *, const void *, void *);
+	static bool refreshTGLPanelStream(void *path, const uint32_t *mode);
 	bool tglPanelDepthReady {false};
  bool display13PanelPWMReady {},display13PanelPowerReady {},display13PanelProbeReady {};
  mach_vm_address_t orgDisplay13PanelPower {};
@@ -610,6 +611,7 @@ private:
 	mach_vm_address_t orgTGLGamma10 {}, orgTGLRegisterWrite {}, orgTGLFastRegisterWrite {};
 	static void wrapTGLGamma10(void *path, void *transaction, uint32_t control);
 	static void wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value);
+	static void stopTGLFirmwarePipe(void *access, unsigned long reg, uint32_t value, void *caller);
 	static void wrapTGLFastRegisterWrite(void *access, unsigned long reg, uint32_t value);
 	bool tglInactivePorts {false};
 	bool tglPG1Poll {false};
@@ -760,6 +762,7 @@ private:
 	mach_vm_address_t tglEnablePG {}, tglDisablePG {}, tglPortByDDI {};
 	mach_vm_address_t orgTGLEnableAUXPower {}, orgTGLDisableAUXPower {};
 	bool tglAUXParentReady {false};
+	bool tglEDPNoASSR {false};     // -wex-edp-no-assr: no eDP alternate scrambler reset (sink 0x10a and DP_TP_CTL bit6), as i915.
 	void *tglAUXParentOwner {};
 	// Qualified PHY backends only; immutable while AUX references are live.
 	// Explicit fixed-DP wiring selects the common TC1..6 backend.
@@ -832,6 +835,14 @@ private:
 	static EDPTrainingRate::WriteOutcome writeTGLTrainingRate(void *,void *,unsigned) asm("_wexTGLTrainingRateWrite");
 	static uint32_t programTGLPanelRate(void *port,const uint8_t *bytes);
 	static uint32_t sendTGLAUXWrite(void *port,uint32_t address,void *data,uint32_t length,void *caller);
+	static bool selectTGLPanelRate(void *port,const uint8_t *link,void *caller,uint32_t &result);
+	static void cycleTGLPanel(void *port);
+	static void flushTGLLatePattern(void *port, unsigned where);
+	static void stepTGLI915Register(void *access, unsigned long reg, uint32_t value);
+	static void powerTGLPanelI915(void *port);
+	static uint32_t *panelControlCopyTGL(void *access);
+	static uint32_t holdTGLPanelPower(void *access, uint32_t value);
+	static void logTGLPanel(uint32_t reg, uint32_t value, uint32_t status);
 	static uint32_t trainTGLPanel(void *port,void *request);
 
 	bool tglBootstrapAUXReady {};
@@ -932,6 +943,21 @@ private:
 	__attribute__((noinline)) static bool runXELPMemoryStage(IOService *that, IOPCIDevice *provider);
 	__attribute__((noinline)) static bool configureAlderLakeNWithGT(IOService *that, IOPCIDevice *provider, IOMemoryMap *map, bool &released);
 	bool tglAcceleratorRequested {false}, tglAcceleratorReady {false};
+	bool tglSkipGPUTicks {false}; // -wex-skip-gputicks: return 0 for GPU_TICKS (0x2910) reads.
+	bool tglEDPMaxLanes {false}; // -wex-edp-max-lanes (local experiment): train DDI A eDP with the sink's max lane count.
+	bool tglEDPKeepDeeper {false}; // -wex-edp-keep-deeper (local experiment): keep a deeper firmware eDP depth.
+	bool tglEDPCRWait {false}; // -wex-edp-cr-wait (local experiment): wait 20 ms before the first TPS1 status read.
+	bool tglEDPAuxHold {false};    // -wex-edp-aux-hold: keep AUX A powered while the eDP link exists (i915 main_link_aux_power_domain_get).
+	bool tglEDPI915PPS {false};    // -wex-edp-i915-pps: i915 panel power placement, VBT delays, DDI buffer idle wait, OUI + D0.
+	bool tglEDPLateConfig {false}; // -wex-edp-late-config: link configuration DPCD writes only after the source drives TPS1.
+	bool tglEDPODCC {false};       // -wex-edp-odcc: icl_combo_phys_init ODCC clock select / RUN_DCC_ONCE on PHY A.
+	bool tglEDPRefreshModeset {false}; // -wex-edp-refresh-modeset: eDP M/N change (40<->165 Hz) takes a complete modeset.
+	bool tglEDPLatePattern {false}; // -wex-edp-tps-late (local experiment): send the sink TRAINING_PATTERN_SET only after the source drives the pattern (i915 order).
+	bool tglEDPPanelCycle {false}; // -wex-edp-pps-cycle (local experiment): i915 eDP sink sequence (D3, PPS off/cycle/on, source OUI, D0) before the first training, plus DPCD 0x108 = 8b/10b.
+	bool tglEDPFirmwareOff {false}; // -wex-edp-fw-off (local experiment): stop the GOP transcoder A and its VDSC like i915 before PW2 is released.
+	bool tglEDPRateSelect {false}; // -wex-edp-rate-select (local experiment): set the internal eDP rate with LINK_RATE_SET (0x115) after re-reading 0x010, as the GOP and i915 do.
+	bool tglEDPDSCOff {false}; // -wex-edp-dsc-off (local experiment): clear a firmware-left sink DSC enable before eDP training.
+	bool tglEDPClockOrder {false}; // -wex-edp-clock-order (local experiment): TGL transcoder clock-off order for the Combo eDP panel too.
 	mach_vm_address_t orgTGLAcceleratorProbe {}, orgTGLAcceleratorFailure {};
 	mach_vm_address_t orgTGLAcceleratorRegister {}, orgTGLAcceleratorStatusMemory {}, orgTGLAcceleratorEngine {};
 	static IOService *wrapTGLAcceleratorProbe(IOService *that, IOService *provider, SInt32 *score);

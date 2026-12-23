@@ -63,10 +63,12 @@ inline bool sameLink(Stream live, const Stream &firmware) {
 // Keep the same SDR mode, lane count and port, at the requested depth or
 // during a depth promotion. The donor still decides whether the resulting
 // plan can be applied through its partial modeset.
-inline bool propose(const Stream &stream, const Receiver &sink, const void *timing, uint32_t *plan) {
+// allowDeeper (local experiment -wex-edp-keep-deeper): also keep a firmware link
+// that runs deeper than requested (e.g. GOP 10 bpc, macOS 8 bpc), at the firmware depth.
+inline bool propose(const Stream &stream, const Receiver &sink, const void *timing, uint32_t *plan, bool allowDeeper = false) {
     const unsigned depth = (stream.func >> 20) & 7, desired = (plan[1] >> 20) & 7;
     const unsigned bpc[] = {8,10,6}, enc[] = {2,4,1}, msa[] = {0x20,0x40,0};
-    if (depth > 2 || desired > 2 || bpc[depth] > bpc[desired] ||
+    if (depth > 2 || desired > 2 || (!allowDeeper && bpc[depth] > bpc[desired]) ||
         ((stream.func ^ plan[1]) & ~0x700000U) || field<uint16_t>(timing,0x88) != 1 ||
         field<uint16_t>(timing,0x8a) != enc[desired] || field<uint16_t>(timing,0x8e) > 1 ||
         field<uint32_t>(timing,0x84) || field<uint16_t>(timing,0x90) || (plan[3] & 0xc006) ||
