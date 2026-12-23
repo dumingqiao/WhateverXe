@@ -14209,7 +14209,10 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 			tglConnectionLock = IOSimpleLockAlloc();
 
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLPlatformNVRAMABIReady", tglPlatformNVRAMReady);
-			if (tglHDMIB) {
+			// An internal eDP panel needs the same correction as native HDMI whenever the
+			// donor changes DPLL0 to another link rate. -wex-tgl-pll-table applies it
+			// without HDMI on the Intel GPU.
+			if (tglHDMIB || checkKernelArgument("-wex-tgl-pll-table")) {
 				// r319: the donor's combo PLL tables still contain ICL MMIO
 				// addresses. TGL moved DPLL0/1 CFGCR0/1 (Linux v6.12 i915_reg.h).
 				// Correct both reads and writes through the native tables; retain
